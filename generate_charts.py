@@ -42,15 +42,20 @@ def load_parquet_subset(
         mappings = map_data["mappings"]
         stats = map_data["stats"]
 
-    # 2. Open parquet file and read a single RecordBatch
+    # 2. Open parquet file and read a random row group to keep RAM usage minimal and data dynamic
     pf = pq.ParquetFile(parquet_path)
-    total_rows = pf.metadata.num_rows
-    num_samples = min(num_samples, total_rows)
+    num_row_groups = pf.num_row_groups
     
-    # Use iter_batches to load exactly num_samples rows without loading the rest of the file
-    for batch in pf.iter_batches(batch_size=num_samples):
-        table = pa.Table.from_batches([batch])
-        break
+    # Select a random row group
+    rg_idx = random.randint(0, num_row_groups - 1)
+    table = pf.read_row_group(rg_idx)
+    
+    # Slice a random contiguous block of size num_samples
+    total_rg_rows = table.num_rows
+    num_samples = min(num_samples, total_rg_rows)
+    if total_rg_rows > num_samples:
+        start_row = random.randint(0, total_rg_rows - num_samples)
+        table = table.slice(start_row, num_samples)
 
     # 3. Extract targets and metadata
     sequence_lengths = table.column("sequence_length").to_numpy().astype(np.int32)
@@ -251,14 +256,28 @@ def main():
     logger.info(f"Correlation (r):        {r_val:.4f}")
     logger.info("=========================================")
 
-    # 7. Generate prediction forecast charts (4 random users)
-    logger.info("Generating prediction forecast charts for random users...")
-    fig, axes = plt.subplots(2, 2, figsize=(16, 11))
-    fig.suptitle("Predict-Power: Time-Series Forecast Visualizations", fontsize=16, fontweight="bold", color="#0f172a", y=0.97)
+    # 7. Generate prediction forecast charts (4 random active users with step-by-step historical predictions)
+    # Filter to active users who have non-trivial consumption rates and fewer zero days
+    active_idxs = []
+    for idx in range(len(valid_indices)):
+        seq_len = sequence_lengths[idx].item()
+        consumptions = temporal_feats["input_consumption"][idx, :seq_len].numpy()
+        mean_rate = np.mean(consumptions)
+        zero_ratio = np.mean(consumptions < 1e-5)
+        # Scaled consumption: > 1 kWh/day is > 0.001 in scaled units
+        if mean_rate > 0.001 and zero_ratio < 0.2:
+            active_idxs.append(idx)
+            
+    logger.info(f"Found {len(active_idxs)} active customers in the subset.")
+    if len(active_idxs) < 4:
+        active_idxs = list(range(len(valid_indices)))
 
-    # Use a fixed seed for selecting the 4 users to keep visual artifacts consistent
-    random.seed(123)
-    user_idxs = random.sample(range(len(valid_indices)), min(4, len(valid_indices)))
+    logger.info("Generating prediction forecast charts for random active users...")
+    fig, axes = plt.subplots(2, 2, figsize=(16, 12))
+    fig.suptitle("Predict-Power: Step-by-Step Sequence Forecast Visualizations (Active Customers)", fontsize=16, fontweight="bold", color="#0f172a", y=0.97)
+
+    # Select 4 random active users from the filtered indices
+    user_idxs = random.sample(active_idxs, min(4, len(active_idxs)))
 
     for i, u_idx in enumerate(user_idxs):
         ax = axes[i // 2, i % 2]
@@ -266,84 +285,119 @@ def main():
         seq_len = sequence_lengths[u_idx].item()
         dts = temporal_feats["input_dt"][u_idx, :seq_len].numpy()
         consumptions = temporal_feats["input_consumption"][u_idx, :seq_len].numpy()
+        next_dt = target_dt[u_idx].item()
+        actual_con = target_consumption[u_idx].item()
+        actual_rate = actual_con / next_dt
+
+        # Build prefix batch for this user to get step-by-step predictions
+        batch_static_cats = {}
+        for col in static_cats.keys():
+            batch_static_cats[col] = static_cats[col][u_idx].repeat(seq_len)
+            
+        batch_static_nums = static_nums[u_idx].unsqueeze(0).repeat(seq_len, 1)
         
-        # Reconstruct time axis as cumulative days
-        time_days = np.cumsum(dts)
-        # Compute daily consumption rate (kWh/day)
-        historical_rates = consumptions / (dts + 1e-8)
+        batch_temporal_feats = {}
+        for col in temporal_feats.keys():
+            orig_seq = temporal_feats[col][u_idx]
+            prefix_batch = torch.zeros((seq_len, len(orig_seq)), dtype=orig_seq.dtype)
+            for k in range(seq_len):
+                prefix_batch[k, :k+1] = orig_seq[:k+1]
+            batch_temporal_feats[col] = prefix_batch
+            
+        batch_sequence_lengths = torch.arange(1, seq_len + 1, dtype=torch.long)
+
+        # Run inference for this user's step-by-step history
+        with torch.no_grad():
+            sc_dev = {k: v.to(device) for k, v in batch_static_cats.items()}
+            sn_dev = batch_static_nums.to(device)
+            tf_dev = {k: v.to(device) for k, v in batch_temporal_feats.items()}
+            sl_dev = batch_sequence_lengths.to(device)
+
+            pi_batch, mu_batch, theta_batch = model(sc_dev, sn_dev, tf_dev, sl_dev)
+            
+            pi_b = pi_batch.cpu().numpy()
+            mu_b = mu_batch.cpu().numpy()
+            theta_b = theta_batch.cpu().numpy()
+
+        # Reconstruct actual timeline (cumulative elapsed days)
+        # Includes the target billing cycle duration at the end
+        actual_times = np.cumsum(np.append(dts, next_dt))
+        # Note: input_consumption is already stored as the consumption rate (kWh/day) in scaled space
+        historical_rates = consumptions
+        actual_rates = np.append(historical_rates, actual_rate)
+
+        # Reconstruct step-by-step predicted rates and standard deviations
+        # Prediction at index k (history length k+1) forecasts step k+1 (which is at actual_times[k+1])
+        pred_times = actual_times[1:]
+        pred_rates = (1.0 - pi_b) * mu_b
+        pred_stds = np.zeros_like(pred_rates)
         
-        # Historical sequence plot (solid line with modern slate blue color)
+        for k in range(seq_len):
+            dt_step = dts[k+1] if k < seq_len - 1 else next_dt
+            mu_cycle = mu_b[k] * dt_step
+            var_cycle = mu_cycle + (mu_cycle ** 2) / (theta_b[k] + 1e-8)
+            pred_stds[k] = np.sqrt(var_cycle) / dt_step
+
+        # Rescale from preprocessed space back to real-world kWh/day (multiply by 1000)
+        actual_rates = actual_rates * 1000.0
+        pred_rates = pred_rates * 1000.0
+        pred_stds = pred_stds * 1000.0
+
+        # 1. Plot actual rates (solid blue line with circle markers)
         ax.plot(
-            time_days, 
-            historical_rates, 
-            color="#3b82f6", 
+            actual_times, 
+            actual_rates, 
+            color="#2563eb", 
             marker="o", 
             markeredgecolor="#1d4ed8",
             markerfacecolor="#60a5fa",
             markersize=5, 
             linewidth=2.2, 
-            label="Historical Cycle Rates"
+            label="Actual Rates",
+            zorder=3
         )
         
-        # Add actual next cycle rate (emerald green star)
-        next_dt = target_dt[u_idx].item()
-        actual_con = target_consumption[u_idx].item()
-        actual_rate = actual_con / next_dt
-        target_time = time_days[-1] + next_dt
-        
-        ax.scatter(
-            target_time, 
-            actual_rate, 
-            color="#10b981", 
-            marker="*", 
-            s=180, 
-            edgecolors="#047857",
-            linewidths=1.2,
-            label="Actual Next Cycle", 
-            zorder=6
+        # 2. Plot predicted rates (dashed rose-red line with diamond markers)
+        ax.plot(
+            pred_times,
+            pred_rates,
+            color="#e11d48",
+            linestyle="--",
+            marker="D",
+            markeredgecolor="#9f1239",
+            markerfacecolor="#fb7185",
+            markersize=5,
+            linewidth=1.8,
+            label="Predicted Rates (Dashed)",
+            zorder=4
         )
         
-        # Add predicted next cycle rate (rose red diamond)
-        pred_rate = (1.0 - pi[u_idx]) * mu[u_idx]
-        
-        # Calculate standard deviation/dispersion in daily rate space
-        mu_cycle = mu[u_idx] * next_dt
-        var_cycle = mu_cycle + (mu_cycle ** 2) / (theta[u_idx] + 1e-8)
-        std_rate = np.sqrt(var_cycle) / next_dt
-        
-        # Draw a beautiful, modern shaded prediction range representing ±1 std dev (rather than error lines)
-        lower_bound = max(0.0, pred_rate - std_rate)
-        upper_bound = pred_rate + std_rate
-        
-        # Show range as vertical line + shaded region surrounding forecast time
-        ax.vlines(
-            target_time, 
+        # 3. Draw shaded prediction range representing ±1 standard deviation of dispersion
+        lower_bound = np.maximum(0.0, pred_rates - pred_stds)
+        upper_bound = pred_rates + pred_stds
+        ax.fill_between(
+            pred_times, 
             lower_bound, 
             upper_bound, 
-            colors="#f43f5e", 
-            linestyles="-", 
-            linewidths=3.0, 
-            alpha=0.35, 
-            label="Confidence Interval (±1 SD)"
+            color="#f43f5e", 
+            alpha=0.15, 
+            label="Confidence Interval (±1 SD)",
+            zorder=2
         )
         
+        # Draw a star on the final prediction to highlight the main target cycle
         ax.scatter(
-            target_time, 
-            pred_rate, 
-            color="#e11d48", 
-            marker="D", 
-            s=90, 
-            edgecolors="#9f1239",
-            linewidths=1.2,
-            label="Predicted Mean Rate", 
-            zorder=6
+            pred_times[-1], 
+            pred_rates[-1], 
+            color="#9f1239", 
+            marker="*", 
+            s=120, 
+            zorder=5
         )
         
         ax.set_title(f"Customer Profile #{u_idx + 1} (History length: {seq_len})", fontsize=12, fontweight="bold", color="#1e293b", pad=10)
         ax.set_xlabel("Elapsed Time (days)", fontsize=10, labelpad=5)
         ax.set_ylabel("Consumption Rate (kWh/day)", fontsize=10, labelpad=5)
-        
-        # Custom ticks formatting
         ax.tick_params(axis="both", which="both", length=4, width=0.8)
         
         if i == 0:
