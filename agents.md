@@ -1,7 +1,7 @@
 # Predict-Power Project: User-Level Electricity Consumption Forecasting
 
 Welcome to the **Predict-Power** project workspace. This project is built around the core objective of analyzing and predicting the electricity consumption of individual users over time. 
-
+ do not run python commands that load the fulll database since the database is big and cause ram issue
 > **هدف کلی پروژه:** پیش‌بینی مصرف برق هر کاربر (ارزیابی رفتار مصرفی و تخمین تقاضای آینده)
 
 ---
