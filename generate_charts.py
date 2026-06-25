@@ -484,6 +484,76 @@ def main():
     plt.savefig(performance_img_path, dpi=180, bbox_inches="tight")
     plt.close()
     logger.info(f"Saved model performance analysis charts to: {performance_img_path}")
+
+    # 9. Generate Feature & Prediction Correlation Matrix (RdBu_r heatmap)
+    logger.info("Generating feature and prediction correlation matrix...")
+    import pandas as pd
+    
+    with open(mapping_path, "r", encoding="utf-8") as f:
+        map_data = json.load(f)
+        stats = map_data["stats"]
+        
+    capacity_std = stats["static_Info_Power_Capacity_kW"]["std"]
+    capacity_mean = stats["static_Info_Power_Capacity_kW"]["mean"]
+    deficiency_std = stats["static_Info_Deficiency_Count"]["std"]
+    deficiency_mean = stats["static_Info_Deficiency_Count"]["mean"]
+    test_std = stats["static_Info_Test_Count"]["std"]
+    test_mean = stats["static_Info_Test_Count"]["mean"]
+    
+    unscaled_capacity = static_nums[:, 0].numpy() * capacity_std + capacity_mean
+    unscaled_deficiency = static_nums[:, 1].numpy() * deficiency_std + deficiency_mean
+    unscaled_test = static_nums[:, 2].numpy() * test_std + test_mean
+    
+    corr_df = pd.DataFrame({
+        "Actual Cons": target_consumption_np,
+        "Cycle Days": target_dt_np,
+        "Actual Rate": (target_consumption_np / (target_dt_np + 1e-8)) * 1000.0,
+        "Predicted Rate": (predicted_consumption / (target_dt_np + 1e-8)) * 1000.0,
+        "Zero Prob (pi)": pi,
+        "Capacity (kW)": unscaled_capacity,
+        "Deficiencies": unscaled_deficiency,
+        "Test Count": unscaled_test
+    })
+    
+    corr = corr_df.corr()
+    
+    fig, ax = plt.subplots(figsize=(10, 8))
+    # Disable global grid setting for heatmap representation
+    ax.grid(False)
+    
+    im = ax.imshow(corr, cmap="RdBu_r", vmin=-1.0, vmax=1.0)
+    
+    # Modern colorbar
+    cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+    cbar.ax.tick_params(labelsize=9)
+    cbar.set_label("Pearson Correlation Coefficient", fontsize=10, labelpad=10)
+    
+    # Set tick labels
+    labels = corr.columns
+    ax.set_xticks(np.arange(len(labels)))
+    ax.set_yticks(np.arange(len(labels)))
+    ax.set_xticklabels(labels, rotation=45, ha="right", fontsize=10, fontweight="bold")
+    ax.set_yticklabels(labels, fontsize=10, fontweight="bold")
+    
+    # Annotate correlation values inside the cells
+    for i in range(len(labels)):
+        for j in range(len(labels)):
+            val = corr.iloc[i, j]
+            # Choose text color based on cell color depth for contrast
+            text_color = "white" if abs(val) > 0.45 else "#0f172a"
+            ax.text(
+                j, i, f"{val:.2f}",
+                ha="center", va="center",
+                color=text_color, fontsize=10, fontweight="bold"
+            )
+            
+    ax.set_title("Predict-Power: Feature & Prediction Correlation Matrix", fontsize=14, fontweight="bold", color="#0f172a", pad=20)
+    plt.tight_layout()
+    
+    correlation_img_path = os.path.join(script_dir, "model_correlation_matrix.png")
+    plt.savefig(correlation_img_path, dpi=180, bbox_inches="tight")
+    plt.close()
+    logger.info(f"Saved feature correlation matrix to: {correlation_img_path}")
     logger.info("Prediction chart generation completed successfully!")
 
 if __name__ == "__main__":
