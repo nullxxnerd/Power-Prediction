@@ -1,0 +1,41 @@
+# ============================================================
+# Central Config for Predict-Power Pipeline
+# ============================================================
+
+project_name: "predict_power_zinb"
+random_seed: 42
+
+paths:
+  # Raw data.xlsx path relative to the root Predict-Power directory
+  raw_data_path: "../data.xlsx"
+  # Output folder for processed Parquet splits
+  output_dir: "../data_preprocessed"
+  
+  # Sequence output filenames
+  train_sequences: "train_sequences.parquet"
+  valid_sequences: "valid_sequences.parquet"
+  test_sequences: "test_sequences.parquet"
+
+dataset:
+  # Ratios for validation and testing cohorts (customer-level split)
+  valid_ratio: 0.10
+  test_ratio: 0.10
+
+sequences:
+  # Minimum and maximum sequence lengths for customer historical windowing
+  min_input_length: 12
+  max_input_length: 60
+  # Stride of sliding window sequence construction
+  sequence_stride: 2
+
+features:
+  input_features:
+    - input_consumption
+    - input_dt
+    - input_mask
+    - input_date_mask
+    - input_month_sin
+    - input_month_cos
+    - input_is_summer
+    
+  target_column: target_consumption_rate
